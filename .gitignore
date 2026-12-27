@@ -1,0 +1,6 @@
+.env
+auth/.env
+__pycache__/
+.idea/
+venv/
+.venv/
