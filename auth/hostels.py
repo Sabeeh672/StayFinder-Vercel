@@ -5,6 +5,8 @@ from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, field_validator
+from typing import Optional
+from google.oauth2.credentials import Credentials
 
 from database import UPLOAD_DIR, get_auth_connection
 import io
@@ -19,17 +21,30 @@ router = APIRouter()
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
-def _upload_to_google_drive(content: bytes, filename: str, mime_type: str) -> Optional[str]:
-    creds_env = os.getenv("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", "").strip()
-    if not creds_env:
+
+def _get_oauth_drive_service():
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    refresh_token = os.getenv("GOOGLE_DRIVE_REFRESH_TOKEN", "").strip()
+
+    if not (client_id and client_secret and refresh_token):
         return None
 
-    if os.path.isfile(creds_env):
-        creds = service_account.Credentials.from_service_account_file(creds_env, scopes=DRIVE_SCOPES)
-    else:
-        creds = service_account.Credentials.from_service_account_info(json.loads(creds_env), scopes=DRIVE_SCOPES)
+    creds = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=DRIVE_SCOPES,
+    )
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
 
-    drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+def _upload_to_google_drive(content: bytes, filename: str, mime_type: str) -> Optional[str]:
+    drive_service = _get_oauth_drive_service()
+    if drive_service is None:
+        return None
 
     metadata = {"name": filename}
     folder_id = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "").strip()
@@ -37,11 +52,19 @@ def _upload_to_google_drive(content: bytes, filename: str, mime_type: str) -> Op
         metadata["parents"] = [folder_id]
 
     media = MediaIoBaseUpload(io.BytesIO(content), mimetype=mime_type, resumable=False)
-    created_file = drive_service.files().create(body=metadata, media_body=media, fields="id").execute()
-    file_id = created_file["id"]
+    created_file = (
+        drive_service.files()
+        .create(body=metadata, media_body=media, fields="id")
+        .execute()
+    )
+    uploaded_id = created_file["id"]
 
-    drive_service.permissions().create(fileId=file_id, body={"role": "reader", "type": "anyone"}).execute()
-    return f"https://drive.google.com/uc?export=view&id={file_id}"
+    drive_service.permissions().create(
+        fileId=uploaded_id,
+        body={"role": "reader", "type": "anyone"},
+    ).execute()
+
+    return f"https://lh3.googleusercontent.com/d/{uploaded_id}"
 
 
 class HostelCreate(BaseModel):
