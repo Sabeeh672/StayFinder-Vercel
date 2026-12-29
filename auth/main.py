@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 load_dotenv(Path(__file__).resolve().parent / "auth" / ".env")
 
-from auth.AIChat import router as ai_chat_router
+from AIChat import router as ai_chat_router
 from auth.auth import router as auth_router
 from auth.booking import router as bookings_router
 from auth.database import (
