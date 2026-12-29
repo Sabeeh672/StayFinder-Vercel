@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from google import genai
 from google.genai import types
 import pymysql
-from auth.database import get_auth_connection, setup_ai_chat_table
+from database import get_auth_connection, setup_ai_chat_table
 
 router = APIRouter(prefix="/ai", tags=["Hostel AI Assistant"])
 
