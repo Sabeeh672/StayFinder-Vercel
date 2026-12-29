@@ -1,8 +1,7 @@
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
-
 import uvicorn
+from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -10,13 +9,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-# Load environment variables before importing modules that read os.getenv at import time
 load_dotenv(Path(__file__).resolve().parent / "auth" / ".env")
 
-import AIChat
-from auth import router as auth_router
-from booking import router as bookings_router
-from database import (
+from auth import AIChat
+from auth.auth import router as auth_router
+from auth.booking import router as bookings_router
+from auth.database import (
     UPLOAD_DIR,
     setup_ai_chat_table,
     setup_auth_database,
@@ -24,8 +22,8 @@ from database import (
     setup_hostel_tables,
     setup_owner_tables,
 )
-from hostels import router as hostels_router
-from owner_auth import admin_router, owner_router
+from auth.hostels import router as hostels_router
+from auth.owner_auth import admin_router, owner_router
 
 
 @asynccontextmanager

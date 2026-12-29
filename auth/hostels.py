@@ -7,10 +7,41 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, field_validator
 
 from database import UPLOAD_DIR, get_auth_connection
+import io
+import json
+from typing import List
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 
 router = APIRouter()
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+
+def _upload_to_google_drive(content: bytes, filename: str, mime_type: str) -> Optional[str]:
+    creds_env = os.getenv("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not creds_env:
+        return None
+
+    if os.path.isfile(creds_env):
+        creds = service_account.Credentials.from_service_account_file(creds_env, scopes=DRIVE_SCOPES)
+    else:
+        creds = service_account.Credentials.from_service_account_info(json.loads(creds_env), scopes=DRIVE_SCOPES)
+
+    drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+    metadata = {"name": filename}
+    folder_id = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+    if folder_id:
+        metadata["parents"] = [folder_id]
+
+    media = MediaIoBaseUpload(io.BytesIO(content), mimetype=mime_type, resumable=False)
+    created_file = drive_service.files().create(body=metadata, media_body=media, fields="id").execute()
+    file_id = created_file["id"]
+
+    drive_service.permissions().create(fileId=file_id, body={"role": "reader", "type": "anyone"}).execute()
+    return f"https://drive.google.com/uc?export=view&id={file_id}"
 
 
 class HostelCreate(BaseModel):
@@ -272,27 +303,38 @@ def update_hostel(hostel_id: int, payload: HostelUpdate):
         if connection:
             connection.close()
 
+@router.post("/hostels/{hostel_id}/upload-images")
+async def upload_hostel_images(hostel_id: int, request: Request, files: List[UploadFile] = File(...)):
+    if not files:
+        raise HTTPException(status_code=400, detail="No images provided.")
 
-@router.post("/hostels/{hostel_id}/upload-image")
-async def upload_hostel_image(hostel_id: int, request: Request, file: UploadFile = File(...)):
     os.makedirs(UPLOAD_DIR, exist_ok=True)
-    ext = os.path.splitext(file.filename or "")[1].lower()
-    if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        ext = ".jpg"
-
-    saved_name = f"hostel_{hostel_id}_{uuid.uuid4().hex[:10]}{ext}"
-    saved_path = os.path.join(UPLOAD_DIR, saved_name)
-
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
-
-    with open(saved_path, "wb") as out_file:
-        out_file.write(content)
-
+    uploaded_urls: List[str] = []
     base_url = str(request.base_url).rstrip("/")
-    image_url = f"{base_url}/uploads/{saved_name}"
 
+    for file in files:
+        content = await file.read()
+        if not content:
+            continue
+        ext = os.path.splitext(file.filename or "")[1].lower()
+        if ext not in ALLOWED_IMAGE_EXTENSIONS:
+            ext = ".jpg"
+        mime_type = file.content_type or ("image/png" if ext == ".png" else "image/jpeg")
+        saved_name = f"hostel_{hostel_id}_{uuid.uuid4().hex[:10]}{ext}"
+
+        drive_url = _upload_to_google_drive(content, saved_name, mime_type)
+        if drive_url:
+            uploaded_urls.append(drive_url)
+        else:
+            saved_path = os.path.join(UPLOAD_DIR, saved_name)
+            with open(saved_path, "wb") as out_file:
+                out_file.write(content)
+            uploaded_urls.append(f"{base_url}/uploads/{saved_name}")
+
+    if not uploaded_urls:
+        raise HTTPException(status_code=400, detail="Uploaded images are empty.")
+
+    primary_url = uploaded_urls[0]
     connection = None
     cursor = None
     try:
@@ -303,12 +345,12 @@ async def upload_hostel_image(hostel_id: int, request: Request, file: UploadFile
         if not existing:
             raise HTTPException(status_code=404, detail="Hostel not found.")
 
-        cursor.execute("UPDATE hostels SET image_url = %s WHERE id = %s", (image_url, hostel_id))
+        cursor.execute("UPDATE hostels SET image_url = %s WHERE id = %s", (primary_url, hostel_id))
         connection.commit()
 
         return {
             "success": True,
-            "message": "Hostel photo uploaded successfully!",
+            "message": "Hostel photos uploaded successfully!",
             "data": {
                 "id": hostel_id,
                 "owner_id": existing.get("owner_id"),
@@ -317,7 +359,8 @@ async def upload_hostel_image(hostel_id: int, request: Request, file: UploadFile
                 "facilities": existing.get("facilities"),
                 "rent_per_room": existing.get("rent_per_room") or 0,
                 "available_rooms": existing.get("available_rooms") or 0,
-                "image_url": image_url,
+                "image_url": primary_url,
+                "image_urls": uploaded_urls,
             },
         }
     except HTTPException:
@@ -325,8 +368,6 @@ async def upload_hostel_image(hostel_id: int, request: Request, file: UploadFile
     except Exception as e:
         if connection:
             connection.rollback()
-        print(f"Upload Hostel Image Error: {e}")
-        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Image upload failed: {str(e)}")
     finally:
         if cursor:
