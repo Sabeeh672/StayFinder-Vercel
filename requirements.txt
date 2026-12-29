@@ -37,3 +37,5 @@ typing-inspection==0.4.4
 urllib3==2.8.0
 uvicorn==0.54.0
 websockets==17.4
+google-api-python-client
+google-auth-httplib2
