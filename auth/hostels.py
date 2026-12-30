@@ -5,7 +5,7 @@ import traceback
 import uuid
 from typing import List, Optional
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -17,6 +17,7 @@ router = APIRouter()
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+MAX_HOSTEL_IMAGES = 8
 
 
 def _get_oauth_drive_service():
@@ -66,6 +67,17 @@ def _upload_to_google_drive(content: bytes, filename: str, mime_type: str) -> Op
     return f"https://lh3.googleusercontent.com/d/{uploaded_id}"
 
 
+def _clean_gender(raw_gender: Optional[str], default: str = "Not Specified") -> str:
+    if raw_gender and raw_gender.strip():
+        lowered = raw_gender.strip().lower()
+        if lowered in ("boys", "boy", "male"):
+            return "Boys"
+        if lowered in ("girls", "girl", "female"):
+            return "Girls"
+        return raw_gender.strip()
+    return default
+
+
 def _parse_images(raw_images, fallback_url: Optional[str]) -> List[str]:
     urls: List[str] = []
     if isinstance(raw_images, list):
@@ -84,9 +96,9 @@ def _parse_images(raw_images, fallback_url: Optional[str]) -> List[str]:
     if fallback_url and fallback_url.strip():
         clean_fallback = fallback_url.strip()
         if clean_fallback not in urls:
-            urls.insert(0, clean_fallback)
+            urls.append(clean_fallback)
 
-    return list(dict.fromkeys(urls))
+    return list(dict.fromkeys(urls))[:MAX_HOSTEL_IMAGES]
 
 
 def _has_column(cursor, table_name: str, column_name: str) -> bool:
@@ -110,9 +122,14 @@ class HostelCreate(BaseModel):
     name: str
     address: Optional[str] = None
     facilities: Optional[str] = None
+    gender: Optional[str] = "Not Specified"
     rent_per_room: int
     available_rooms: int = 0
+    total_rooms: int = 0
+    total_beds: int = 0
     image_url: Optional[str] = None
+    images: Optional[List[str]] = None
+    image_urls: Optional[List[str]] = None
 
     @field_validator("name")
     @classmethod
@@ -129,11 +146,11 @@ class HostelCreate(BaseModel):
             raise ValueError("Rent per room must be greater than 0.")
         return value
 
-    @field_validator("available_rooms")
+    @field_validator("available_rooms", "total_rooms", "total_beds")
     @classmethod
-    def validate_rooms(cls, value: int) -> int:
+    def validate_non_negative(cls, value: int) -> int:
         if value < 0:
-            raise ValueError("Available rooms cannot be negative.")
+            raise ValueError("Counts cannot be negative.")
         return value
 
 
@@ -141,41 +158,58 @@ class HostelUpdate(BaseModel):
     name: Optional[str] = None
     address: Optional[str] = None
     facilities: Optional[str] = None
+    gender: Optional[str] = None
     rent_per_room: Optional[int] = None
     available_rooms: Optional[int] = None
+    total_rooms: Optional[int] = None
+    total_beds: Optional[int] = None
     image_url: Optional[str] = None
+    images: Optional[List[str]] = None
+    image_urls: Optional[List[str]] = None
 
 
 def _row_to_hostel_dict(r) -> dict:
     if isinstance(r, dict):
         primary = r.get("image_url")
         images = _parse_images(r.get("images"), primary)
+        avail_rooms = int(r.get("available_rooms") or 0)
+        tot_rooms = max(int(r.get("total_rooms") or 0), avail_rooms)
+        tot_beds = int(r.get("total_beds") or 0)
         return {
             "id": r["id"],
             "owner_id": r.get("owner_id"),
             "name": r["name"],
             "address": r.get("address"),
             "facilities": r.get("facilities"),
+            "gender": _clean_gender(r.get("gender")),
             "rent_per_room": int(r.get("rent_per_room") or 0),
-            "available_rooms": int(r.get("available_rooms") or 0),
+            "available_rooms": avail_rooms,
+            "total_rooms": tot_rooms,
+            "total_beds": tot_beds,
             "image_url": primary or (images[0] if images else None),
             "images": images,
+            "image_urls": images,
             "rating": float(r.get("rating") or 0),
             "rating_count": int(r.get("rating_count") or 0),
         }
 
     primary = r[7]
     images = _parse_images(None, primary)
+    avail_rooms = int(r[6] or 0)
     return {
         "id": r[0],
         "owner_id": r[1],
         "name": r[2],
         "address": r[3],
         "facilities": r[4],
+        "gender": "Not Specified",
         "rent_per_room": int(r[5] or 0),
-        "available_rooms": int(r[6] or 0),
+        "available_rooms": avail_rooms,
+        "total_rooms": avail_rooms,
+        "total_beds": 0,
         "image_url": primary,
         "images": images,
+        "image_urls": images,
         "rating": float(r[8] or 0),
         "rating_count": int(r[9] or 0),
     }
@@ -186,8 +220,15 @@ def create_hostel(hostel: HostelCreate):
     clean_name = hostel.name.strip()
     clean_address = hostel.address.strip() if hostel.address and hostel.address.strip() else None
     clean_facilities = hostel.facilities.strip() if hostel.facilities and hostel.facilities.strip() else None
+    clean_gender = _clean_gender(hostel.gender)
     clean_image = hostel.image_url.strip() if hostel.image_url and hostel.image_url.strip() else None
-    initial_images = [clean_image] if clean_image else []
+
+    raw_list = (hostel.images or []) + (hostel.image_urls or [])
+    initial_images = _parse_images(raw_list, clean_image)
+    primary_url = clean_image or (initial_images[0] if initial_images else None)
+
+    resolved_total_rooms = max(hostel.total_rooms, hostel.available_rooms)
+    resolved_total_beds = hostel.total_beds
 
     connection = None
     cursor = None
@@ -195,42 +236,41 @@ def create_hostel(hostel: HostelCreate):
         connection = get_auth_connection()
         cursor = connection.cursor()
 
-        has_images_col = _has_column(cursor, "hostels", "images")
-        if has_images_col:
-            sql = """
-                INSERT INTO hostels (
-                    owner_id, name, address, facilities, rent_per_room, available_rooms, image_url, images
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """
-            params = (
-                hostel.owner_id,
-                clean_name,
-                clean_address,
-                clean_facilities,
-                hostel.rent_per_room,
-                hostel.available_rooms,
-                clean_image,
-                json.dumps(initial_images),
-            )
-        else:
-            sql = """
-                INSERT INTO hostels (
-                    owner_id, name, address, facilities, rent_per_room, available_rooms, image_url
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-            """
-            params = (
-                hostel.owner_id,
-                clean_name,
-                clean_address,
-                clean_facilities,
-                hostel.rent_per_room,
-                hostel.available_rooms,
-                clean_image,
-            )
+        cols = [
+            "owner_id",
+            "name",
+            "address",
+            "facilities",
+            "rent_per_room",
+            "available_rooms",
+            "image_url",
+        ]
+        vals = [
+            hostel.owner_id,
+            clean_name,
+            clean_address,
+            clean_facilities,
+            hostel.rent_per_room,
+            hostel.available_rooms,
+            primary_url,
+        ]
 
-        cursor.execute(sql, params)
+        if _has_column(cursor, "hostels", "images"):
+            cols.append("images")
+            vals.append(json.dumps(initial_images))
+        if _has_column(cursor, "hostels", "total_rooms"):
+            cols.append("total_rooms")
+            vals.append(resolved_total_rooms)
+        if _has_column(cursor, "hostels", "total_beds"):
+            cols.append("total_beds")
+            vals.append(resolved_total_beds)
+        if _has_column(cursor, "hostels", "gender"):
+            cols.append("gender")
+            vals.append(clean_gender)
+
+        placeholders = ", ".join(["%s"] * len(cols))
+        col_clause = ", ".join(f"`{c}`" for c in cols)
+        cursor.execute(f"INSERT INTO hostels ({col_clause}) VALUES ({placeholders})", tuple(vals))
         connection.commit()
         hostel_id = cursor.lastrowid
 
@@ -243,10 +283,14 @@ def create_hostel(hostel: HostelCreate):
                 "name": clean_name,
                 "address": clean_address,
                 "facilities": clean_facilities,
+                "gender": clean_gender,
                 "rent_per_room": hostel.rent_per_room,
                 "available_rooms": hostel.available_rooms,
-                "image_url": clean_image,
+                "total_rooms": resolved_total_rooms,
+                "total_beds": resolved_total_beds,
+                "image_url": primary_url,
                 "images": initial_images,
+                "image_urls": initial_images,
                 "rating": 0.0,
                 "rating_count": 0,
             },
@@ -278,15 +322,28 @@ def list_hostels(
         cursor = connection.cursor()
 
         has_images_col = _has_column(cursor, "hostels", "images")
+        has_total_rooms_col = _has_column(cursor, "hostels", "total_rooms")
+        has_total_beds_col = _has_column(cursor, "hostels", "total_beds")
+        has_gender_col = _has_column(cursor, "hostels", "gender")
         has_reviews_table = _table_exists(cursor, "hostel_reviews")
 
-        images_select = ", h.images" if has_images_col else ""
-        images_group = ", h.images" if has_images_col else ""
+        extra_cols = []
+        if has_images_col:
+            extra_cols.append("h.images")
+        if has_total_rooms_col:
+            extra_cols.append("h.total_rooms")
+        if has_total_beds_col:
+            extra_cols.append("h.total_beds")
+        if has_gender_col:
+            extra_cols.append("h.gender")
+
+        extra_select = "".join(f", {c}" for c in extra_cols)
+        extra_group = "".join(f", {c}" for c in extra_cols)
 
         if has_reviews_table:
             sql = f"""
                 SELECT h.id, h.owner_id, h.name, h.address, h.facilities,
-                       h.rent_per_room, h.available_rooms, h.image_url{images_select},
+                       h.rent_per_room, h.available_rooms, h.image_url{extra_select},
                        COALESCE(ROUND(AVG(r.rating), 1), 0) AS rating,
                        COUNT(r.id) AS rating_count
                 FROM hostels h
@@ -295,7 +352,7 @@ def list_hostels(
         else:
             sql = f"""
                 SELECT h.id, h.owner_id, h.name, h.address, h.facilities,
-                       h.rent_per_room, h.available_rooms, h.image_url{images_select},
+                       h.rent_per_room, h.available_rooms, h.image_url{extra_select},
                        0 AS rating,
                        0 AS rating_count
                 FROM hostels h
@@ -310,10 +367,16 @@ def list_hostels(
 
         if search and search.strip():
             like = f"%{search.strip()}%"
-            conditions.append(
-                "(h.name LIKE %s OR COALESCE(h.address, '') LIKE %s OR COALESCE(h.facilities, '') LIKE %s)"
-            )
+            search_clauses = [
+                "h.name LIKE %s",
+                "COALESCE(h.address, '') LIKE %s",
+                "COALESCE(h.facilities, '') LIKE %s",
+            ]
             params += [like, like, like]
+            if has_gender_col:
+                search_clauses.append("COALESCE(h.gender, '') LIKE %s")
+                params.append(like)
+            conditions.append("(" + " OR ".join(search_clauses) + ")")
 
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
@@ -321,7 +384,7 @@ def list_hostels(
         if has_reviews_table:
             sql += f"""
                 GROUP BY h.id, h.owner_id, h.name, h.address, h.facilities,
-                         h.rent_per_room, h.available_rooms, h.image_url{images_group}
+                         h.rent_per_room, h.available_rooms, h.image_url{extra_group}
             """
 
         sql += " ORDER BY h.id DESC LIMIT %s OFFSET %s"
@@ -362,33 +425,84 @@ def update_hostel(hostel_id: int, payload: HostelUpdate):
             if payload.facilities and payload.facilities.strip()
             else existing.get("facilities")
         )
+        new_gender = (
+            _clean_gender(payload.gender, default=_clean_gender(existing.get("gender")))
+            if payload.gender is not None
+            else _clean_gender(existing.get("gender"))
+        )
         new_rent = payload.rent_per_room if payload.rent_per_room is not None else existing["rent_per_room"]
-        new_rooms = (
+        new_avail_rooms = (
             payload.available_rooms if payload.available_rooms is not None else existing["available_rooms"]
         )
-        new_image_url = (
-            payload.image_url.strip()
-            if payload.image_url is not None and payload.image_url.strip()
-            else existing.get("image_url")
+        existing_total_rooms = int(existing.get("total_rooms") or 0)
+        new_total_rooms = max(
+            payload.total_rooms if payload.total_rooms is not None else existing_total_rooms,
+            new_avail_rooms,
         )
+        existing_total_beds = int(existing.get("total_beds") or 0)
+        new_total_beds = payload.total_beds if payload.total_beds is not None else existing_total_beds
 
         if new_rent <= 0:
             raise HTTPException(status_code=400, detail="Rent per room must be greater than 0.")
-        if new_rooms < 0:
-            raise HTTPException(status_code=400, detail="Available rooms cannot be negative.")
+        if new_avail_rooms < 0 or new_total_rooms < 0 or new_total_beds < 0:
+            raise HTTPException(status_code=400, detail="Room and bed counts cannot be negative.")
+        if new_avail_rooms > new_total_rooms:
+            raise HTTPException(
+                status_code=400,
+                detail="Available rooms must be less than or equal to total rooms.",
+            )
 
+        existing_images = _parse_images(existing.get("images"), existing.get("image_url"))
+        if payload.images is not None or payload.image_urls is not None:
+            combined_payload_imgs = (payload.images or []) + (payload.image_urls or [])
+            new_images = _parse_images(combined_payload_imgs, payload.image_url)
+        else:
+            new_images = existing_images
+
+        new_image_url = (
+            payload.image_url.strip()
+            if payload.image_url is not None and payload.image_url.strip()
+            else (new_images[0] if new_images else existing.get("image_url"))
+        )
+        if new_image_url and new_image_url not in new_images:
+            new_images = ([new_image_url] + new_images)[:MAX_HOSTEL_IMAGES]
+
+        set_clauses = [
+            "`name` = %s",
+            "`address` = %s",
+            "`facilities` = %s",
+            "`rent_per_room` = %s",
+            "`available_rooms` = %s",
+            "`image_url` = %s",
+        ]
+        params = [
+            new_name,
+            new_address,
+            new_facilities,
+            new_rent,
+            new_avail_rooms,
+            new_image_url,
+        ]
+
+        if _has_column(cursor, "hostels", "images"):
+            set_clauses.append("`images` = %s")
+            params.append(json.dumps(new_images))
+        if _has_column(cursor, "hostels", "total_rooms"):
+            set_clauses.append("`total_rooms` = %s")
+            params.append(new_total_rooms)
+        if _has_column(cursor, "hostels", "total_beds"):
+            set_clauses.append("`total_beds` = %s")
+            params.append(new_total_beds)
+        if _has_column(cursor, "hostels", "gender"):
+            set_clauses.append("`gender` = %s")
+            params.append(new_gender)
+
+        params.append(hostel_id)
         cursor.execute(
-            """
-            UPDATE hostels
-            SET name = %s, address = %s, facilities = %s,
-                rent_per_room = %s, available_rooms = %s, image_url = %s
-            WHERE id = %s
-            """,
-            (new_name, new_address, new_facilities, new_rent, new_rooms, new_image_url, hostel_id),
+            f"UPDATE hostels SET {', '.join(set_clauses)} WHERE id = %s",
+            tuple(params),
         )
         connection.commit()
-
-        images = _parse_images(existing.get("images"), new_image_url)
 
         return {
             "success": True,
@@ -399,10 +513,14 @@ def update_hostel(hostel_id: int, payload: HostelUpdate):
                 "name": new_name,
                 "address": new_address,
                 "facilities": new_facilities,
+                "gender": new_gender,
                 "rent_per_room": new_rent,
-                "available_rooms": new_rooms,
+                "available_rooms": new_avail_rooms,
+                "total_rooms": new_total_rooms,
+                "total_beds": new_total_beds,
                 "image_url": new_image_url,
-                "images": images,
+                "images": new_images,
+                "image_urls": new_images,
             },
         }
     except HTTPException:
@@ -421,15 +539,21 @@ def update_hostel(hostel_id: int, payload: HostelUpdate):
 
 
 @router.post("/hostels/{hostel_id}/upload-images")
-async def upload_hostel_images(hostel_id: int, request: Request, files: List[UploadFile] = File(...)):
+async def upload_hostel_images(
+    hostel_id: int,
+    request: Request,
+    files: List[UploadFile] = File(...),
+    replace_existing: bool = Form(True),
+):
     if not files:
         raise HTTPException(status_code=400, detail="No images provided.")
 
+    limited_files = files[:MAX_HOSTEL_IMAGES]
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     uploaded_urls: List[str] = []
     base_url = str(request.base_url).rstrip("/")
 
-    for file in files:
+    for file in limited_files:
         content = await file.read()
         if not content:
             continue
@@ -448,6 +572,7 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
                 out_file.write(content)
             uploaded_urls.append(f"{base_url}/uploads/{saved_name}")
 
+    uploaded_urls = list(dict.fromkeys(uploaded_urls))[:MAX_HOSTEL_IMAGES]
     if not uploaded_urls:
         raise HTTPException(status_code=400, detail="Uploaded images are empty.")
 
@@ -461,8 +586,12 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
         if not existing:
             raise HTTPException(status_code=404, detail="Hostel not found.")
 
-        old_images = _parse_images(existing.get("images"), existing.get("image_url"))
-        all_images = list(dict.fromkeys(old_images + uploaded_urls))
+        if replace_existing:
+            all_images = uploaded_urls
+        else:
+            old_images = _parse_images(existing.get("images"), existing.get("image_url"))
+            all_images = list(dict.fromkeys(old_images + uploaded_urls))[:MAX_HOSTEL_IMAGES]
+
         primary_url = all_images[0]
 
         if _has_column(cursor, "hostels", "images"):
@@ -477,6 +606,10 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
             )
         connection.commit()
 
+        avail_rooms = int(existing.get("available_rooms") or 0)
+        tot_rooms = max(int(existing.get("total_rooms") or 0), avail_rooms)
+        tot_beds = int(existing.get("total_beds") or 0)
+
         return {
             "success": True,
             "message": "Hostel photos uploaded successfully!",
@@ -486,8 +619,11 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
                 "name": existing["name"],
                 "address": existing.get("address"),
                 "facilities": existing.get("facilities"),
+                "gender": _clean_gender(existing.get("gender")),
                 "rent_per_room": int(existing.get("rent_per_room") or 0),
-                "available_rooms": int(existing.get("available_rooms") or 0),
+                "available_rooms": avail_rooms,
+                "total_rooms": tot_rooms,
+                "total_beds": tot_beds,
                 "image_url": primary_url,
                 "image_urls": all_images,
                 "images": all_images,
