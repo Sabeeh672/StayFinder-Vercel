@@ -246,10 +246,35 @@ def list_booking_requests(
     try:
         connection = get_auth_connection()
         cursor = connection.cursor()
+
+        # Clean up stale PENDING requests for students who are already APPROVED/ACTIVE elsewhere
+        cursor.execute(
+            """
+            UPDATE booking_requests br
+            JOIN (
+                SELECT DISTINCT LOWER(student_email) AS email
+                FROM booking_requests
+                WHERE UPPER(status) IN ('APPROVED', 'ACTIVE')
+            ) enrolled ON LOWER(br.student_email) = enrolled.email
+            SET br.status = 'CANCELLED',
+                br.status_note = 'Auto-cancelled: student already registered in a hostel'
+            WHERE UPPER(br.status) = 'PENDING'
+            """
+        )
+        connection.commit()
+
         cursor.execute(sql, params)
         rows = cursor.fetchall()
-        return [_row_to_booking_dict(r) for r in rows]
+        result = []
+        for r in rows:
+            item = _row_to_booking_dict(r)
+            if owner_id is not None and item["status"].upper() == "CANCELLED" and "Auto-cancelled" in item["status_note"]:
+                continue
+            result.append(item)
+        return result
     except Exception as e:
+        if connection:
+            connection.rollback()
         print(f"List Bookings Error: {e}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Failed to fetch bookings: {str(e)}")
