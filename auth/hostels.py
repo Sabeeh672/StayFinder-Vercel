@@ -1,20 +1,17 @@
+import io
+import json
 import os
 import traceback
 import uuid
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
-from pydantic import BaseModel, field_validator
-from typing import Optional
 from google.oauth2.credentials import Credentials
-
-from database import UPLOAD_DIR, get_auth_connection
-import io
-import json
-from typing import List
-from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
+from pydantic import BaseModel, field_validator
+
+from database import UPLOAD_DIR, get_auth_connection
 
 router = APIRouter()
 
@@ -57,7 +54,9 @@ def _upload_to_google_drive(content: bytes, filename: str, mime_type: str) -> Op
         .create(body=metadata, media_body=media, fields="id")
         .execute()
     )
-    uploaded_id = created_file["id"]
+    uploaded_id = created_file.get("id")
+    if not uploaded_id:
+        return None
 
     drive_service.permissions().create(
         fileId=uploaded_id,
@@ -65,6 +64,45 @@ def _upload_to_google_drive(content: bytes, filename: str, mime_type: str) -> Op
     ).execute()
 
     return f"https://lh3.googleusercontent.com/d/{uploaded_id}"
+
+
+def _parse_images(raw_images, fallback_url: Optional[str]) -> List[str]:
+    urls: List[str] = []
+    if isinstance(raw_images, list):
+        urls = [str(u).strip() for u in raw_images if u and str(u).strip()]
+    elif isinstance(raw_images, str) and raw_images.strip():
+        raw_str = raw_images.strip()
+        try:
+            parsed = json.loads(raw_str)
+            if isinstance(parsed, list):
+                urls = [str(u).strip() for u in parsed if u and str(u).strip()]
+            elif isinstance(parsed, str) and parsed.strip():
+                urls = [parsed.strip()]
+        except Exception:
+            urls = [part.strip() for part in raw_str.split(",") if part.strip()]
+
+    if fallback_url and fallback_url.strip():
+        clean_fallback = fallback_url.strip()
+        if clean_fallback not in urls:
+            urls.insert(0, clean_fallback)
+
+    return list(dict.fromkeys(urls))
+
+
+def _has_column(cursor, table_name: str, column_name: str) -> bool:
+    try:
+        cursor.execute(f"SHOW COLUMNS FROM `{table_name}` LIKE %s", (column_name,))
+        return cursor.fetchone() is not None
+    except Exception:
+        return False
+
+
+def _table_exists(cursor, table_name: str) -> bool:
+    try:
+        cursor.execute("SHOW TABLES LIKE %s", (table_name,))
+        return cursor.fetchone() is not None
+    except Exception:
+        return False
 
 
 class HostelCreate(BaseModel):
@@ -110,27 +148,34 @@ class HostelUpdate(BaseModel):
 
 def _row_to_hostel_dict(r) -> dict:
     if isinstance(r, dict):
+        primary = r.get("image_url")
+        images = _parse_images(r.get("images"), primary)
         return {
             "id": r["id"],
             "owner_id": r.get("owner_id"),
             "name": r["name"],
             "address": r.get("address"),
             "facilities": r.get("facilities"),
-            "rent_per_room": r.get("rent_per_room") or 0,
-            "available_rooms": r.get("available_rooms") or 0,
-            "image_url": r.get("image_url"),
+            "rent_per_room": int(r.get("rent_per_room") or 0),
+            "available_rooms": int(r.get("available_rooms") or 0),
+            "image_url": primary or (images[0] if images else None),
+            "images": images,
             "rating": float(r.get("rating") or 0),
             "rating_count": int(r.get("rating_count") or 0),
         }
+
+    primary = r[7]
+    images = _parse_images(None, primary)
     return {
         "id": r[0],
         "owner_id": r[1],
         "name": r[2],
         "address": r[3],
         "facilities": r[4],
-        "rent_per_room": r[5] or 0,
-        "available_rooms": r[6] or 0,
-        "image_url": r[7],
+        "rent_per_room": int(r[5] or 0),
+        "available_rooms": int(r[6] or 0),
+        "image_url": primary,
+        "images": images,
         "rating": float(r[8] or 0),
         "rating_count": int(r[9] or 0),
     }
@@ -138,27 +183,53 @@ def _row_to_hostel_dict(r) -> dict:
 
 @router.post("/hostels/")
 def create_hostel(hostel: HostelCreate):
-    sql = """
-        INSERT INTO hostels (
-            owner_id, name, address, facilities, rent_per_room, available_rooms, image_url
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-    """
-    params = (
-        hostel.owner_id,
-        hostel.name.strip(),
-        hostel.address.strip() if hostel.address and hostel.address.strip() else None,
-        hostel.facilities.strip() if hostel.facilities and hostel.facilities.strip() else None,
-        hostel.rent_per_room,
-        hostel.available_rooms,
-        hostel.image_url.strip() if hostel.image_url and hostel.image_url.strip() else None,
-    )
+    clean_name = hostel.name.strip()
+    clean_address = hostel.address.strip() if hostel.address and hostel.address.strip() else None
+    clean_facilities = hostel.facilities.strip() if hostel.facilities and hostel.facilities.strip() else None
+    clean_image = hostel.image_url.strip() if hostel.image_url and hostel.image_url.strip() else None
+    initial_images = [clean_image] if clean_image else []
 
     connection = None
     cursor = None
     try:
         connection = get_auth_connection()
         cursor = connection.cursor()
+
+        has_images_col = _has_column(cursor, "hostels", "images")
+        if has_images_col:
+            sql = """
+                INSERT INTO hostels (
+                    owner_id, name, address, facilities, rent_per_room, available_rooms, image_url, images
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """
+            params = (
+                hostel.owner_id,
+                clean_name,
+                clean_address,
+                clean_facilities,
+                hostel.rent_per_room,
+                hostel.available_rooms,
+                clean_image,
+                json.dumps(initial_images),
+            )
+        else:
+            sql = """
+                INSERT INTO hostels (
+                    owner_id, name, address, facilities, rent_per_room, available_rooms, image_url
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """
+            params = (
+                hostel.owner_id,
+                clean_name,
+                clean_address,
+                clean_facilities,
+                hostel.rent_per_room,
+                hostel.available_rooms,
+                clean_image,
+            )
+
         cursor.execute(sql, params)
         connection.commit()
         hostel_id = cursor.lastrowid
@@ -168,13 +239,14 @@ def create_hostel(hostel: HostelCreate):
             "message": "Hostel added successfully!",
             "data": {
                 "id": hostel_id,
-                "owner_id": params[0],
-                "name": params[1],
-                "address": params[2],
-                "facilities": params[3],
-                "rent_per_room": params[4],
-                "available_rooms": params[5],
-                "image_url": params[6],
+                "owner_id": hostel.owner_id,
+                "name": clean_name,
+                "address": clean_address,
+                "facilities": clean_facilities,
+                "rent_per_room": hostel.rent_per_room,
+                "available_rooms": hostel.available_rooms,
+                "image_url": clean_image,
+                "images": initial_images,
                 "rating": 0.0,
                 "rating_count": 0,
             },
@@ -199,44 +271,62 @@ def list_hostels(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    sql = """
-        SELECT h.id, h.owner_id, h.name, h.address, h.facilities,
-               h.rent_per_room, h.available_rooms, h.image_url,
-               COALESCE(ROUND(AVG(r.rating), 1), 0) AS rating,
-               COUNT(r.id) AS rating_count
-        FROM hostels h
-        LEFT JOIN hostel_reviews r ON r.hostel_id = h.id
-    """
-    conditions = []
-    params = []
-
-    if owner_id is not None:
-        conditions.append("h.owner_id = %s")
-        params.append(owner_id)
-
-    if search and search.strip():
-        like = f"%{search.strip()}%"
-        conditions.append(
-            "(h.name LIKE %s OR COALESCE(h.address, '') LIKE %s OR COALESCE(h.facilities, '') LIKE %s)"
-        )
-        params += [like, like, like]
-
-    if conditions:
-        sql += " WHERE " + " AND ".join(conditions)
-
-    sql += """
-        GROUP BY h.id, h.owner_id, h.name, h.address, h.facilities,
-                 h.rent_per_room, h.available_rooms, h.image_url
-        ORDER BY h.id DESC
-        LIMIT %s OFFSET %s
-    """
-    params += [limit, offset]
-
     connection = None
     cursor = None
     try:
         connection = get_auth_connection()
         cursor = connection.cursor()
+
+        has_images_col = _has_column(cursor, "hostels", "images")
+        has_reviews_table = _table_exists(cursor, "hostel_reviews")
+
+        images_select = ", h.images" if has_images_col else ""
+        images_group = ", h.images" if has_images_col else ""
+
+        if has_reviews_table:
+            sql = f"""
+                SELECT h.id, h.owner_id, h.name, h.address, h.facilities,
+                       h.rent_per_room, h.available_rooms, h.image_url{images_select},
+                       COALESCE(ROUND(AVG(r.rating), 1), 0) AS rating,
+                       COUNT(r.id) AS rating_count
+                FROM hostels h
+                LEFT JOIN hostel_reviews r ON r.hostel_id = h.id
+            """
+        else:
+            sql = f"""
+                SELECT h.id, h.owner_id, h.name, h.address, h.facilities,
+                       h.rent_per_room, h.available_rooms, h.image_url{images_select},
+                       0 AS rating,
+                       0 AS rating_count
+                FROM hostels h
+            """
+
+        conditions = []
+        params = []
+
+        if owner_id is not None:
+            conditions.append("h.owner_id = %s")
+            params.append(owner_id)
+
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            conditions.append(
+                "(h.name LIKE %s OR COALESCE(h.address, '') LIKE %s OR COALESCE(h.facilities, '') LIKE %s)"
+            )
+            params += [like, like, like]
+
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+
+        if has_reviews_table:
+            sql += f"""
+                GROUP BY h.id, h.owner_id, h.name, h.address, h.facilities,
+                         h.rent_per_room, h.available_rooms, h.image_url{images_group}
+            """
+
+        sql += " ORDER BY h.id DESC LIMIT %s OFFSET %s"
+        params += [limit, offset]
+
         cursor.execute(sql, params)
         rows = cursor.fetchall()
         return [_row_to_hostel_dict(r) for r in rows]
@@ -298,6 +388,8 @@ def update_hostel(hostel_id: int, payload: HostelUpdate):
         )
         connection.commit()
 
+        images = _parse_images(existing.get("images"), new_image_url)
+
         return {
             "success": True,
             "message": "Hostel updated successfully!",
@@ -310,6 +402,7 @@ def update_hostel(hostel_id: int, payload: HostelUpdate):
                 "rent_per_room": new_rent,
                 "available_rooms": new_rooms,
                 "image_url": new_image_url,
+                "images": images,
             },
         }
     except HTTPException:
@@ -325,6 +418,7 @@ def update_hostel(hostel_id: int, payload: HostelUpdate):
             cursor.close()
         if connection:
             connection.close()
+
 
 @router.post("/hostels/{hostel_id}/upload-images")
 async def upload_hostel_images(hostel_id: int, request: Request, files: List[UploadFile] = File(...)):
@@ -357,7 +451,6 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
     if not uploaded_urls:
         raise HTTPException(status_code=400, detail="Uploaded images are empty.")
 
-    primary_url = uploaded_urls[0]
     connection = None
     cursor = None
     try:
@@ -368,7 +461,20 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
         if not existing:
             raise HTTPException(status_code=404, detail="Hostel not found.")
 
-        cursor.execute("UPDATE hostels SET image_url = %s WHERE id = %s", (primary_url, hostel_id))
+        old_images = _parse_images(existing.get("images"), existing.get("image_url"))
+        all_images = list(dict.fromkeys(old_images + uploaded_urls))
+        primary_url = all_images[0]
+
+        if _has_column(cursor, "hostels", "images"):
+            cursor.execute(
+                "UPDATE hostels SET image_url = %s, images = %s WHERE id = %s",
+                (primary_url, json.dumps(all_images), hostel_id),
+            )
+        else:
+            cursor.execute(
+                "UPDATE hostels SET image_url = %s WHERE id = %s",
+                (primary_url, hostel_id),
+            )
         connection.commit()
 
         return {
@@ -380,10 +486,11 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
                 "name": existing["name"],
                 "address": existing.get("address"),
                 "facilities": existing.get("facilities"),
-                "rent_per_room": existing.get("rent_per_room") or 0,
-                "available_rooms": existing.get("available_rooms") or 0,
+                "rent_per_room": int(existing.get("rent_per_room") or 0),
+                "available_rooms": int(existing.get("available_rooms") or 0),
                 "image_url": primary_url,
-                "image_urls": uploaded_urls,
+                "image_urls": all_images,
+                "images": all_images,
             },
         }
     except HTTPException:
@@ -391,7 +498,69 @@ async def upload_hostel_images(hostel_id: int, request: Request, files: List[Upl
     except Exception as e:
         if connection:
             connection.rollback()
+        print(f"Image Upload Error: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Image upload failed: {str(e)}")
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@router.delete("/hostels/{hostel_id}")
+def delete_hostel(hostel_id: int):
+    connection = None
+    cursor = None
+    try:
+        connection = get_auth_connection()
+        cursor = connection.cursor()
+
+        cursor.execute("SELECT id, name FROM hostels WHERE id = %s", (hostel_id,))
+        existing = cursor.fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Hostel not found.")
+
+        hostel_name = existing["name"] if isinstance(existing, dict) else existing[1]
+
+        if _table_exists(cursor, "booking_requests"):
+            if _has_column(cursor, "booking_requests", "hostel_id"):
+                cursor.execute("DELETE FROM booking_requests WHERE hostel_id = %s", (hostel_id,))
+            if _has_column(cursor, "booking_requests", "hostel_name") and hostel_name:
+                cursor.execute("DELETE FROM booking_requests WHERE hostel_name = %s", (hostel_name,))
+
+        for table_name in ("bookings", "enrollments"):
+            if _table_exists(cursor, table_name) and _has_column(cursor, table_name, "hostel_id"):
+                cursor.execute(f"DELETE FROM `{table_name}` WHERE hostel_id = %s", (hostel_id,))
+
+        for user_table in ("users", "students"):
+            if _table_exists(cursor, user_table):
+                for col_name in ("enrolled_hostel_id", "hostel_id", "current_hostel_id"):
+                    if _has_column(cursor, user_table, col_name):
+                        cursor.execute(
+                            f"UPDATE `{user_table}` SET `{col_name}` = NULL WHERE `{col_name}` = %s",
+                            (hostel_id,),
+                        )
+
+        if _table_exists(cursor, "hostel_reviews") and _has_column(cursor, "hostel_reviews", "hostel_id"):
+            cursor.execute("DELETE FROM hostel_reviews WHERE hostel_id = %s", (hostel_id,))
+
+        cursor.execute("DELETE FROM hostels WHERE id = %s", (hostel_id,))
+        connection.commit()
+
+        return {
+            "success": True,
+            "message": "Hostel and associated student enrollments removed successfully!",
+            "deleted_hostel_id": hostel_id,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        if connection:
+            connection.rollback()
+        print(f"Delete Hostel Error: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Failed to delete hostel: {str(e)}")
     finally:
         if cursor:
             cursor.close()

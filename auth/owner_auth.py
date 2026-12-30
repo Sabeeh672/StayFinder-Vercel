@@ -563,14 +563,40 @@ def admin_delete_hostel(hostel_id: int, _admin: str = Depends(require_admin)):
     connection = get_auth_connection()
     try:
         cursor = connection.cursor()
-        cursor.execute("SELECT id FROM hostels WHERE id = %s", (hostel_id,))
-        if not cursor.fetchone():
+
+        # 1. Hostel ka naam nikal lo (kyunki booking_requests mein hostel_name match karna ho sakta hai)
+        cursor.execute("SELECT id, name FROM hostels WHERE id = %s", (hostel_id,))
+        hostel = cursor.fetchone()
+        if not hostel:
             raise HTTPException(status_code=404, detail="Hostel not found.")
+
+        hostel_name = hostel["name"] if isinstance(hostel, dict) else hostel[1]
+
+        # 2. booking_requests se is hostel ke saare enrolled/booked students ko remove karo
+        # Agar booking_requests mein hostel_id column hai toh usse bhi delete ho jayega, warna hostel_name se
+        try:
+            cursor.execute("DELETE FROM booking_requests WHERE hostel_id = %s", (hostel_id,))
+        except Exception:
+            cursor.execute("DELETE FROM booking_requests WHERE hostel_name = %s", (hostel_name,))
+
+        # 3. Hostel ke reviews bhi clean kar do (optional lekin safe)
+        try:
+            cursor.execute("DELETE FROM hostel_reviews WHERE hostel_id = %s", (hostel_id,))
+        except Exception:
+            pass
+
+        # 4. Ab hostel delete karo
         cursor.execute("DELETE FROM hostels WHERE id = %s", (hostel_id,))
-        return {"message": "Hostel listing removed successfully."}
+        connection.commit()
+
+        return {
+            "message": "Hostel and all enrolled student bookings removed successfully.",
+            "deleted_hostel_id": hostel_id,
+        }
     except HTTPException:
         raise
     except Exception as e:
+        connection.rollback()
         print(f"Delete Hostel Error: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete hostel.")
     finally:

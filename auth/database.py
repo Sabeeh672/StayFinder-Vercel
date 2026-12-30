@@ -73,16 +73,24 @@ def setup_hostel_tables():
                     name VARCHAR(150) NOT NULL,
                     address VARCHAR(255) NULL,
                     image_url VARCHAR(500) NULL,
+                    images JSON NULL,
                     facilities VARCHAR(255) NULL,
                     rent_per_room INT NOT NULL DEFAULT 0,
                     available_rooms INT NOT NULL DEFAULT 0,
+                    total_rooms INT NOT NULL DEFAULT 0,
+                    total_beds INT NOT NULL DEFAULT 0,
+                    gender VARCHAR(20) NULL DEFAULT 'Not Specified',
                     INDEX idx_hostel_owner (owner_id)
                 )
             """)
             alter_statements = [
                 "ALTER TABLE hostels ADD COLUMN owner_id INT NULL AFTER id",
+                "ALTER TABLE hostels ADD COLUMN images JSON NULL AFTER image_url",
                 "ALTER TABLE hostels ADD COLUMN facilities VARCHAR(255) NULL AFTER address",
                 "ALTER TABLE hostels ADD COLUMN available_rooms INT NOT NULL DEFAULT 0 AFTER rent_per_room",
+                "ALTER TABLE hostels ADD COLUMN total_rooms INT NOT NULL DEFAULT 0 AFTER available_rooms",
+                "ALTER TABLE hostels ADD COLUMN total_beds INT NOT NULL DEFAULT 0 AFTER total_rooms",
+                "ALTER TABLE hostels ADD COLUMN gender VARCHAR(20) NULL DEFAULT 'Not Specified' AFTER total_beds",
             ]
             for sql in alter_statements:
                 try:
