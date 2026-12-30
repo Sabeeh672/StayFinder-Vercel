@@ -94,12 +94,13 @@ def create_booking_request(data: BookingCreateRequest):
         if not clean_email:
             raise HTTPException(status_code=400, detail="Student email is required.")
 
+        # Block new request only if student is already APPROVED or ACTIVE in a hostel
         cursor.execute(
             """
             SELECT id, hostel_id, hostel_name, status
             FROM booking_requests
             WHERE LOWER(student_email) = %s
-              AND UPPER(status) IN ('PENDING', 'APPROVED', 'ACTIVE')
+              AND UPPER(status) IN ('APPROVED', 'ACTIVE')
             ORDER BY id DESC
             LIMIT 1
             """,
@@ -112,18 +113,33 @@ def create_booking_request(data: BookingCreateRequest):
                 if isinstance(existing_active, dict)
                 else existing_active[2]
             ) or "your current hostel"
-            active_status = (
-                existing_active.get("status")
-                if isinstance(existing_active, dict)
-                else existing_active[3]
-            ) or "ACTIVE"
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"You already have a {active_status.lower()} registration in {active_hostel_name}. "
+                    f"Already in hostel ({active_hostel_name}). "
                     "Please leave your current hostel first before registering in another hostel."
                 ),
             )
+
+        # Prevent duplicate pending request for the same hostel
+        if data.hostel_id > 0:
+            cursor.execute(
+                """
+                SELECT id
+                FROM booking_requests
+                WHERE LOWER(student_email) = %s
+                  AND hostel_id = %s
+                  AND UPPER(status) = 'PENDING'
+                LIMIT 1
+                """,
+                (clean_email, data.hostel_id),
+            )
+            duplicate_pending = cursor.fetchone()
+            if duplicate_pending:
+                raise HTTPException(
+                    status_code=409,
+                    detail="You already have a pending request for this hostel.",
+                )
 
         resolved_owner_id = data.owner_id
         if resolved_owner_id is None and data.hostel_id > 0:
@@ -362,6 +378,37 @@ def update_booking_status(booking_id: int, payload: BookingStatusUpdate):
         if not existing:
             raise HTTPException(status_code=404, detail="Booking request not found.")
 
+        student_email = (
+            (existing.get("student_email") if isinstance(existing, dict) else existing[16]) or ""
+        ).strip().lower()
+        approved_hostel_name = (
+            (existing.get("hostel_name") if isinstance(existing, dict) else existing[4]) or "another hostel"
+        ).strip()
+
+        if normalized in ("APPROVED", "ACTIVE") and student_email:
+            cursor.execute(
+                """
+                SELECT id, hostel_name
+                FROM booking_requests
+                WHERE LOWER(student_email) = %s
+                  AND id != %s
+                  AND UPPER(status) IN ('APPROVED', 'ACTIVE')
+                LIMIT 1
+                """,
+                (student_email, booking_id),
+            )
+            already_enrolled = cursor.fetchone()
+            if already_enrolled:
+                existing_hostel = (
+                    already_enrolled.get("hostel_name")
+                    if isinstance(already_enrolled, dict)
+                    else already_enrolled[1]
+                ) or "another hostel"
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Already in hostel ({existing_hostel}).",
+                )
+
         note = (
             payload.status_note.strip()
             if payload.status_note and payload.status_note.strip()
@@ -371,6 +418,21 @@ def update_booking_status(booking_id: int, payload: BookingStatusUpdate):
             "UPDATE booking_requests SET status = %s, status_note = %s WHERE id = %s",
             (normalized, note, booking_id),
         )
+
+        # Auto-cancel other pending requests once student is approved/active in one hostel
+        if normalized in ("APPROVED", "ACTIVE") and student_email:
+            cursor.execute(
+                """
+                UPDATE booking_requests
+                SET status = 'CANCELLED',
+                    status_note = %s
+                WHERE LOWER(student_email) = %s
+                  AND id != %s
+                  AND UPPER(status) = 'PENDING'
+                """,
+                (f"Auto-cancelled: approved in {approved_hostel_name}", student_email, booking_id),
+            )
+
         connection.commit()
 
         cursor.execute("SELECT * FROM booking_requests WHERE id = %s", (booking_id,))
