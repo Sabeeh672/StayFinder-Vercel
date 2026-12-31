@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from feedback import router as feedback_router
 from fastapi.staticfiles import StaticFiles
 
 load_dotenv(Path(__file__).resolve().parent / "auth" / ".env")
@@ -33,6 +34,7 @@ async def lifespan(app: FastAPI):
     setup_owner_tables()
     setup_booking_tables()
     setup_ai_chat_table()
+
     yield
 
 
@@ -65,5 +67,6 @@ app.include_router(owner_router, prefix="/owner")
 app.include_router(admin_router, prefix="/admin")
 app.include_router(bookings_router)
 app.include_router(ai_chat_router)
+app.include_router(feedback_router)
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
