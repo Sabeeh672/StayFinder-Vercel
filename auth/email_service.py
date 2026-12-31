@@ -11,6 +11,7 @@ SENDER_EMAIL = (os.getenv("SENDER_EMAIL") or "").strip()
 BREVO_API_KEY = (os.getenv("BREVO_API_KEY") or "").strip()
 
 
+
 def send_otp_email(receiver_email: str, otp_code: str) -> bool:
     if not BREVO_API_KEY or not SENDER_EMAIL:
         print(f"[DEV MODE - NO EMAIL SENT] Receiver: {receiver_email} | OTP: {otp_code}")
