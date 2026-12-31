@@ -198,17 +198,32 @@ def login(data: LoginRequest):
         saved_device_name = (user.get("device_name") or "another device").strip()
 
         if incoming_device_id:
-            if not saved_device_id:
-                cursor.execute(
-                    "UPDATE users SET device_id=%s, device_name=%s WHERE id=%s",
-                    (incoming_device_id, incoming_device_name, user["id"]),
+            # 1. Check if this device is ALREADY bound to a DIFFERENT user account
+            cursor.execute(
+                "SELECT email FROM users WHERE device_id = %s AND LOWER(email) != %s LIMIT 1",
+                (incoming_device_id, data.email.strip().lower()),
+            )
+            other_user = cursor.fetchone()
+            if other_user:
+                raise HTTPException(
+                    status_code=403,
+                    detail="This device is already registered with another account. Only one account is allowed per device.",
                 )
-                connection.commit()
-            elif saved_device_id != incoming_device_id:
+
+            # 2. Check if THIS user account is ALREADY bound to a DIFFERENT device
+            if saved_device_id and saved_device_id != incoming_device_id:
                 raise HTTPException(
                     status_code=403,
                     detail=f"Account already registered on another device ({saved_device_name}). Ask admin to reset your device.",
                 )
+
+            # 3. Bind device if not yet bound to this user (or keep same device bound)
+            if not saved_device_id:
+                cursor.execute(
+                    "UPDATE users SET device_id = %s, device_name = %s WHERE id = %s",
+                    (incoming_device_id, incoming_device_name, user["id"]),
+                )
+                connection.commit()
 
         return {
             "message": "Login successful",
