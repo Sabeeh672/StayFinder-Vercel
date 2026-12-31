@@ -119,7 +119,8 @@ class AdminBookingStatusRequest(BaseModel):
     status_note: Optional[str] = None
 
 class AdminResetDeviceRequest(BaseModel):
-    email: str
+    email: Optional[str] = None
+    reset_all: bool = False
 
     @field_validator("email")
     @classmethod
@@ -667,10 +668,21 @@ def admin_reset_user_device(
     payload: AdminResetDeviceRequest,
     _admin: str = Depends(require_admin),
 ):
-    clean_email = payload.email.strip().lower()
     connection = get_auth_connection()
     try:
         cursor = connection.cursor()
+
+        if payload.reset_all:
+            cursor.execute("UPDATE users SET device_id = NULL, device_name = NULL")
+            return {
+                "success": True,
+                "message": "All device bindings have been cleared.",
+            }
+
+        clean_email = (payload.email or "").strip().lower()
+        if not clean_email:
+            raise HTTPException(status_code=400, detail="Student email is required.")
+
         cursor.execute(
             "SELECT id, email, device_id FROM users WHERE LOWER(email) = %s",
             (clean_email,),
@@ -681,23 +693,19 @@ def admin_reset_user_device(
 
         old_device_id = (user.get("device_id") or "").strip()
 
-        # 1. Clear this student's device binding
         cursor.execute(
             "UPDATE users SET device_id = NULL, device_name = NULL WHERE id = %s",
             (user["id"],),
         )
-
-        # 2. If this student had a bound device_id, clear it from ANY other row holding it
         if old_device_id:
             cursor.execute(
                 "UPDATE users SET device_id = NULL, device_name = NULL WHERE device_id = %s",
                 (old_device_id,),
             )
 
-        connection.commit()
         return {
             "success": True,
-            "message": f"Device reset complete for {user['email']}. They can now log in cleanly.",
+            "message": f"Device binding reset for {user['email']}.",
         }
     except HTTPException:
         raise
