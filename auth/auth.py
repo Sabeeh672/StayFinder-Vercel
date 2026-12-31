@@ -66,15 +66,6 @@ class VerifyOtpRequest(BaseModel):
         return value.strip()
 
 
-# class LoginRequest(BaseModel):
-#     email: str
-#     password: str
-#
-#     @field_validator("email")
-#     @classmethod
-#     def validate_email(cls, value: str) -> str:
-#         return verify_email_domain(value)
-
 class LoginRequest(BaseModel):
     email: str
     password: str
@@ -106,15 +97,15 @@ def signup(user_data: SignupRequest):
     connection = get_auth_connection()
     try:
         cursor = connection.cursor()
-        cursor.execute("SELECT * FROM users WHERE email = %s", (user_data.email,))
+        cursor.execute("SELECT * FROM users WHERE LOWER(email) = %s", (user_data.email,))
         existing = cursor.fetchone()
 
         if existing:
             if existing["is_active"]:
                 raise HTTPException(status_code=400, detail="Email already registered. Please login.")
             cursor.execute(
-                "UPDATE users SET name=%s, password=%s, otp_code=%s, otp_expires_at=%s WHERE email=%s",
-                (user_data.name, hash_password(user_data.password), otp, expires, user_data.email),
+                "UPDATE users SET name=%s, password=%s, otp_code=%s, otp_expires_at=%s WHERE id=%s",
+                (user_data.name, hash_password(user_data.password), otp, expires, existing["id"]),
             )
         else:
             cursor.execute(
@@ -123,7 +114,7 @@ def signup(user_data: SignupRequest):
                 (user_data.name, user_data.email, hash_password(user_data.password), otp, expires, False),
             )
 
-        connection.commit()  # dono cases ke liye
+        connection.commit()
     except HTTPException:
         raise
     except Exception as e:
@@ -143,7 +134,7 @@ def verify_otp(data: VerifyOtpRequest):
     connection = get_auth_connection()
     try:
         cursor = connection.cursor()
-        cursor.execute("SELECT * FROM users WHERE email = %s", (data.email,))
+        cursor.execute("SELECT * FROM users WHERE LOWER(email) = %s", (data.email,))
         user = cursor.fetchone()
 
         if not user:
@@ -156,8 +147,8 @@ def verify_otp(data: VerifyOtpRequest):
             raise HTTPException(status_code=400, detail="Invalid OTP code. Please check again.")
 
         cursor.execute(
-            "UPDATE users SET is_active=%s, otp_code=NULL, otp_expires_at=NULL WHERE email=%s",
-            (True, data.email),
+            "UPDATE users SET is_active=%s, otp_code=NULL, otp_expires_at=NULL WHERE id=%s",
+            (True, user["id"]),
         )
         connection.commit()
     except HTTPException:
@@ -171,13 +162,13 @@ def verify_otp(data: VerifyOtpRequest):
     return {"message": "Account activated successfully! You can now log in."}
 
 
-
 @router.post("/login/")
 def login(data: LoginRequest):
+    clean_email = data.email.strip().lower()
     connection = get_auth_connection()
     try:
         cursor = connection.cursor()
-        cursor.execute("SELECT * FROM users WHERE email = %s", (data.email,))
+        cursor.execute("SELECT * FROM users WHERE LOWER(email) = %s", (clean_email,))
         user = cursor.fetchone()
 
         if not user:
@@ -201,7 +192,7 @@ def login(data: LoginRequest):
             # 1. Check if this device is ALREADY bound to a DIFFERENT user account
             cursor.execute(
                 "SELECT email FROM users WHERE device_id = %s AND LOWER(email) != %s LIMIT 1",
-                (incoming_device_id, data.email.strip().lower()),
+                (incoming_device_id, clean_email),
             )
             other_user = cursor.fetchone()
             if other_user:
@@ -217,7 +208,7 @@ def login(data: LoginRequest):
                     detail=f"Account already registered on another device ({saved_device_name}). Ask admin to reset your device.",
                 )
 
-            # 3. Bind device if not yet bound to this user (or keep same device bound)
+            # 3. Bind device if not yet bound to this user
             if not saved_device_id:
                 cursor.execute(
                     "UPDATE users SET device_id = %s, device_name = %s WHERE id = %s",
@@ -240,18 +231,27 @@ def login(data: LoginRequest):
 
 @router.post("/users/reset-device/")
 def reset_user_device(data: ResetDeviceRequest):
+    clean_email = data.email.strip().lower()
     connection = get_auth_connection()
     try:
         cursor = connection.cursor()
-        cursor.execute("SELECT id, email FROM users WHERE email = %s", (data.email,))
+        cursor.execute("SELECT id, email, device_id FROM users WHERE LOWER(email) = %s", (clean_email,))
         user = cursor.fetchone()
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
+
+        old_device_id = (user.get("device_id") or "").strip()
 
         cursor.execute(
             "UPDATE users SET device_id = NULL, device_name = NULL WHERE id = %s",
             (user["id"],),
         )
+        if old_device_id:
+            cursor.execute(
+                "UPDATE users SET device_id = NULL, device_name = NULL WHERE device_id = %s",
+                (old_device_id,),
+            )
+
         connection.commit()
         return {
             "success": True,

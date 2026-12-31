@@ -48,6 +48,7 @@ def setup_auth_database():
                 "ALTER TABLE users ADD COLUMN phone VARCHAR(20) NULL AFTER email",
                 "ALTER TABLE users ADD COLUMN device_id VARCHAR(255) NULL",
                 "ALTER TABLE users ADD COLUMN device_name VARCHAR(150) NULL",
+                "SELECT id, email, device_id, device_name FROM users WHERE device_id IS NOT NULL;"
             ]:
                 try:
                     cursor.execute(sql)
