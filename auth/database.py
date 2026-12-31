@@ -242,3 +242,4 @@ def setup_ai_chat_table():
                 conn.close()
             except Exception:
                 pass
+

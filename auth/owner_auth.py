@@ -119,8 +119,7 @@ class AdminBookingStatusRequest(BaseModel):
     status_note: Optional[str] = None
 
 class AdminResetDeviceRequest(BaseModel):
-    email: Optional[str] = None
-    device_id: Optional[str] = None
+    email: str
 
     @field_validator("email")
     @classmethod
@@ -668,40 +667,37 @@ def admin_reset_user_device(
     payload: AdminResetDeviceRequest,
     _admin: str = Depends(require_admin),
 ):
-    clean_email = (payload.email or "").strip().lower()
-    clean_device_id = (payload.device_id or "").strip()
-
-    if not clean_email and not clean_device_id:
-        raise HTTPException(status_code=400, detail="Provide either email or device_id.")
-
+    clean_email = payload.email.strip().lower()
     connection = get_auth_connection()
     try:
         cursor = connection.cursor()
-
-        if clean_device_id:
-            # Free this device so another account can log in here,
-            # while accounts already bound to OTHER devices remain locked to their own device.
-            cursor.execute(
-                "UPDATE users SET device_id = NULL, device_name = NULL WHERE device_id = %s",
-                (clean_device_id,),
-            )
-            return {
-                "success": True,
-                "message": f"Device {clean_device_id} cleared. Another account can now log in on it (accounts bound to other devices still cannot).",
-            }
-
-        cursor.execute("SELECT id, email FROM users WHERE LOWER(email) = %s", (clean_email,))
+        cursor.execute(
+            "SELECT id, email, device_id FROM users WHERE LOWER(email) = %s",
+            (clean_email,),
+        )
         user = cursor.fetchone()
         if not user:
             raise HTTPException(status_code=404, detail="Student not found.")
 
+        old_device_id = (user.get("device_id") or "").strip()
+
+        # 1. Clear this student's device binding
         cursor.execute(
             "UPDATE users SET device_id = NULL, device_name = NULL WHERE id = %s",
             (user["id"],),
         )
+
+        # 2. If this student had a bound device_id, clear it from ANY other row holding it
+        if old_device_id:
+            cursor.execute(
+                "UPDATE users SET device_id = NULL, device_name = NULL WHERE device_id = %s",
+                (old_device_id,),
+            )
+
+        connection.commit()
         return {
             "success": True,
-            "message": f"Device binding reset for {user['email']}. They can now log in on a new device once.",
+            "message": f"Device reset complete for {user['email']}. They can now log in cleanly.",
         }
     except HTTPException:
         raise
