@@ -118,6 +118,14 @@ class AdminBookingStatusRequest(BaseModel):
     status: str
     status_note: Optional[str] = None
 
+class AdminResetDeviceRequest(BaseModel):
+    email: str
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        return verify_email_domain(value)
+
 
 # ------------------------------------------------------------------
 # Internal Helpers
@@ -651,5 +659,34 @@ def admin_update_booking_status(
     except Exception as e:
         print(f"Update Booking Error: {e}")
         raise HTTPException(status_code=500, detail="Failed to update booking.")
+    finally:
+        connection.close()
+
+@admin_router.post("/users/reset-device/")
+def admin_reset_user_device(
+    payload: AdminResetDeviceRequest,
+    _admin: str = Depends(require_admin),
+):
+    connection = get_auth_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT id, email FROM users WHERE email = %s", (payload.email,))
+        user = cursor.fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Student not found.")
+
+        cursor.execute(
+            "UPDATE users SET device_id = NULL, device_name = NULL WHERE id = %s",
+            (user["id"],),
+        )
+        return {
+            "success": True,
+            "message": f"Device binding reset for {user['email']}. They can now log in on a new device.",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Admin Reset Device Error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to reset user device.")
     finally:
         connection.close()
