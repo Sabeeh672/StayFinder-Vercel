@@ -38,12 +38,16 @@ def setup_auth_database():
                     password VARCHAR(100),
                     otp_code VARCHAR(10) NULL,
                     otp_expires_at DATETIME NULL,
-                    is_active BOOLEAN DEFAULT FALSE
+                    is_active BOOLEAN DEFAULT FALSE,
+                    device_id VARCHAR(255) NULL,
+                    device_name VARCHAR(150) NULL
                 )
             """)
             for sql in [
                 "ALTER TABLE users ADD COLUMN otp_expires_at DATETIME NULL",
                 "ALTER TABLE users ADD COLUMN phone VARCHAR(20) NULL AFTER email",
+                "ALTER TABLE users ADD COLUMN device_id VARCHAR(255) NULL",
+                "ALTER TABLE users ADD COLUMN device_name VARCHAR(150) NULL",
             ]:
                 try:
                     cursor.execute(sql)

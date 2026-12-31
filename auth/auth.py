@@ -66,9 +66,29 @@ class VerifyOtpRequest(BaseModel):
         return value.strip()
 
 
+# class LoginRequest(BaseModel):
+#     email: str
+#     password: str
+#
+#     @field_validator("email")
+#     @classmethod
+#     def validate_email(cls, value: str) -> str:
+#         return verify_email_domain(value)
+
 class LoginRequest(BaseModel):
     email: str
     password: str
+    device_id: str | None = None
+    device_name: str | None = None
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        return verify_email_domain(value)
+
+
+class ResetDeviceRequest(BaseModel):
+    email: str
 
     @field_validator("email")
     @classmethod
@@ -151,6 +171,7 @@ def verify_otp(data: VerifyOtpRequest):
     return {"message": "Account activated successfully! You can now log in."}
 
 
+
 @router.post("/login/")
 def login(data: LoginRequest):
     connection = get_auth_connection()
@@ -158,22 +179,75 @@ def login(data: LoginRequest):
         cursor = connection.cursor()
         cursor.execute("SELECT * FROM users WHERE email = %s", (data.email,))
         user = cursor.fetchone()
+
+        if not user:
+            raise HTTPException(status_code=400, detail="User not found")
+        if not user["is_active"]:
+            raise HTTPException(status_code=400, detail="Please verify your email first.")
+
+        try:
+            ok = bcrypt.checkpw(data.password.encode(), user["password"].encode())
+        except Exception:
+            ok = False
+        if not ok:
+            raise HTTPException(status_code=400, detail="Incorrect password")
+
+        incoming_device_id = (data.device_id or "").strip()
+        incoming_device_name = (data.device_name or "Unknown Device").strip()[:150]
+        saved_device_id = (user.get("device_id") or "").strip()
+        saved_device_name = (user.get("device_name") or "another device").strip()
+
+        if incoming_device_id:
+            if not saved_device_id:
+                cursor.execute(
+                    "UPDATE users SET device_id=%s, device_name=%s WHERE id=%s",
+                    (incoming_device_id, incoming_device_name, user["id"]),
+                )
+                connection.commit()
+            elif saved_device_id != incoming_device_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Account already registered on another device ({saved_device_name}). Ask admin to reset your device.",
+                )
+
+        return {
+            "message": "Login successful",
+            "user": {"name": user["name"], "email": user["email"]},
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"Login Error: {e}")
         raise HTTPException(status_code=500, detail="Server error. Please try again.")
     finally:
         connection.close()
 
-    if not user:
-        raise HTTPException(status_code=400, detail="User not found")
-    if not user["is_active"]:
-        raise HTTPException(status_code=400, detail="Please verify your email first.")
 
+@router.post("/users/reset-device/")
+def reset_user_device(data: ResetDeviceRequest):
+    connection = get_auth_connection()
     try:
-        ok = bcrypt.checkpw(data.password.encode(), user["password"].encode())
-    except Exception:
-        ok = False
-    if not ok:
-        raise HTTPException(status_code=400, detail="Incorrect password")
+        cursor = connection.cursor()
+        cursor.execute("SELECT id, email FROM users WHERE email = %s", (data.email,))
+        user = cursor.fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
 
-    return {"message": "Login successful", "user": {"name": user["name"], "email": user["email"]}}
+        cursor.execute(
+            "UPDATE users SET device_id = NULL, device_name = NULL WHERE id = %s",
+            (user["id"],),
+        )
+        connection.commit()
+        return {
+            "success": True,
+            "message": f"Device reset successfully for {user['email']}. User can now login on a new device.",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        if connection:
+            connection.rollback()
+        print(f"Reset Device Error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to reset device.")
+    finally:
+        connection.close()
