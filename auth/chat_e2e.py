@@ -1,7 +1,9 @@
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
-from auth.database import get_auth_connection as get_db_connection
-
+try:
+    from database import get_auth_connection as get_db_connection
+except ImportError:
+    from auth.database import get_auth_connection as get_db_connection
 router = APIRouter(prefix="/chat", tags=["E2EE Chat"])
 
 
